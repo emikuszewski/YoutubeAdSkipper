@@ -23,21 +23,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private static let findButtonJS = """
     (function(){
       if (!/(^|\\.)youtube\\.com$/.test(location.hostname)) return 'not_youtube';
-      var sels = ['.ytp-skip-ad-button', '.ytp-ad-skip-button-modern', '.ytp-ad-skip-button', 'button[id^=skip-button]'];
+      function target(b) {
+        var r = b.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return null;
+        var cs = getComputedStyle(b);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.5) return null;
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) return null;
+        var top = document.elementFromPoint(cx, cy);
+        if (!top || !(b === top || b.contains(top))) return null;
+        return JSON.stringify({x: cx, y: cy, ih: innerHeight, dpr: devicePixelRatio});
+      }
+      var sels = ['.ytp-skip-ad-button', '.ytp-ad-skip-button-modern', '.ytp-ad-skip-button', 'button[id^=skip-button]', '.ytp-ad-survey-skip-button'];
       for (var i = 0; i < sels.length; i++) {
         var list = document.querySelectorAll('#movie_player ' + sels[i]);
-        for (var j = 0; j < list.length; j++) {
-          var b = list[j];
-          var r = b.getBoundingClientRect();
-          if (r.width < 2 || r.height < 2) continue;
-          var cs = getComputedStyle(b);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.5) continue;
-          var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-          if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) continue;
-          var top = document.elementFromPoint(cx, cy);
-          if (!top || !(b === top || b.contains(top))) continue;
-          return JSON.stringify({x: cx, y: cy, ih: innerHeight, dpr: devicePixelRatio});
-        }
+        for (var j = 0; j < list.length; j++) { var t = target(list[j]); if (t) return t; }
+      }
+      var btns = document.querySelectorAll('#movie_player button, #movie_player [role=button]');
+      for (var k = 0; k < btns.length; k++) {
+        var label = (btns[k].getAttribute('aria-label') || '') + ' ' + btns[k].textContent;
+        if (/skip\\s+survey/i.test(label)) { var s = target(btns[k]); if (s) return s; }
       }
       return 'none';
     })();
