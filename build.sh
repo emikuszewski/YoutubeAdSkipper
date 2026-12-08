@@ -27,8 +27,15 @@ swiftc \
     YouTubeAdSkipper/main.swift \
     YouTubeAdSkipper/AppDelegate.swift
 
-# Sign the whole bundle (ad-hoc) so macOS ties permissions to this bundle ID.
-codesign --force --sign - --identifier com.emikuszewski.YouTubeAdSkipper "$APP"
+# Sign with a stable local certificate if present, so macOS keeps Accessibility/Automation
+# permissions across rebuilds. Falls back to ad-hoc (permissions reset on every rebuild).
+IDENTITY="YouTubeAdSkipper Signing"
+if security find-identity -v -p codesigning | grep -q "\"$IDENTITY\""; then
+    codesign --force --sign "$IDENTITY" --identifier com.emikuszewski.YouTubeAdSkipper "$APP"
+else
+    echo "⚠️  '$IDENTITY' certificate not found — signing ad-hoc."
+    codesign --force --sign - --identifier com.emikuszewski.YouTubeAdSkipper "$APP"
+fi
 
 echo ""
 echo "✅ Build complete: $APP"
