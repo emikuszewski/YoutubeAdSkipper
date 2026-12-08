@@ -19,7 +19,7 @@ swiftc \
     -O \
     -swift-version 5 \
     -o "$APP/Contents/MacOS/YouTubeAdSkipper" \
-    -target arm64-apple-macos12.0 \
+    -target arm64-apple-macos13.0 \
     -sdk "$(xcrun --show-sdk-path)" \
     -framework Cocoa \
     -framework Quartz \

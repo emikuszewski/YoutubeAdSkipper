@@ -1,6 +1,7 @@
 import Cocoa
 import Quartz
 import ApplicationServices
+import ServiceManagement
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private static let chromeBundleID = "com.google.Chrome"
@@ -93,10 +94,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.tag = 103
+        menu.addItem(loginItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
 
         for item in menu.items where item.action != nil { item.target = self }
         statusItem.menu = menu
+        updateLaunchAtLoginItem()
+    }
+
+    // MARK: - Start at Login
+
+    private func updateLaunchAtLoginItem() {
+        statusItem.menu?.item(withTag: 103)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't change Start at Login"
+            alert.informativeText = "\(error.localizedDescription)\n\nYou can also add it manually in System Settings → General → Login Items."
+            alert.runModal()
+        }
+        if SMAppService.mainApp.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+        updateLaunchAtLoginItem()
     }
 
     private func setStatus(_ text: String) {
