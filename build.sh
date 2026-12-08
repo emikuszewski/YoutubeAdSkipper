@@ -1,45 +1,48 @@
 #!/bin/bash
 
-# YouTube Ad Skipper v8 - Build Script
+# YouTube Ad Skipper v9 - Build Script
 
 set -e
+cd "$(dirname "$0")"
 
-echo "🔨 Building YouTube Ad Skipper v8..."
+APP=build/YouTubeAdSkipper.app
 
-# Create build directory
-mkdir -p build/YouTubeAdSkipper.app/Contents/MacOS
-mkdir -p build/YouTubeAdSkipper.app/Contents/Resources
+echo "🔨 Building YouTube Ad Skipper v9..."
 
-# Copy Info.plist
-cp YouTubeAdSkipper/Info.plist build/YouTubeAdSkipper.app/Contents/
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/Resources"
 
-# Compile Swift files
+cp YouTubeAdSkipper/Info.plist "$APP/Contents/"
+
 swiftc \
-    -o build/YouTubeAdSkipper.app/Contents/MacOS/YouTubeAdSkipper \
+    -O \
+    -swift-version 5 \
+    -o "$APP/Contents/MacOS/YouTubeAdSkipper" \
     -target arm64-apple-macos12.0 \
-    -sdk $(xcrun --show-sdk-path) \
+    -sdk "$(xcrun --show-sdk-path)" \
     -framework Cocoa \
     -framework Quartz \
     -framework ApplicationServices \
     YouTubeAdSkipper/main.swift \
     YouTubeAdSkipper/AppDelegate.swift
 
+# Sign the whole bundle (ad-hoc) so macOS ties permissions to this bundle ID.
+codesign --force --sign - --identifier com.emikuszewski.YouTubeAdSkipper "$APP"
+
 echo ""
-echo "✅ Build complete!"
-echo ""
-echo "📍 App location: build/YouTubeAdSkipper.app"
+echo "✅ Build complete: $APP"
 echo ""
 echo "To install:"
-echo "  1. Remove old version first (if installed):"
+echo "  1. Quit the running app (menu bar icon → Quit), then:"
 echo "     rm -rf /Applications/YouTubeAdSkipper.app"
+echo "     mv $APP /Applications/"
 echo ""
-echo "  2. Move new app to Applications:"
-echo "     mv build/YouTubeAdSkipper.app /Applications/"
+echo "  2. In Chrome: View → Developer → Allow JavaScript from Apple Events"
 echo ""
-echo "  3. Open the app - it will appear in your menu bar"
+echo "  3. Open the app — it appears in your menu bar. Grant Accessibility"
+echo "     permission, and click OK when asked to let it control Chrome."
 echo ""
-echo "  4. When Chrome automation permission is requested, click OK"
-echo ""
-echo "  5. To test: play a YouTube video with ads, click menu bar icon,"
-echo "     then 'Test Skip Now' when skip button appears"
+echo "  Note: after a rebuild, macOS may require re-enabling Accessibility"
+echo "  (remove and re-add the app in Privacy & Security → Accessibility)."
 echo ""

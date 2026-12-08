@@ -3,246 +3,297 @@ import Quartz
 import ApplicationServices
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let chromeBundleID = "com.google.Chrome"
+
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var isEnabled = true
     private var skipCount = 0
     private var lastSkipTime: Date = .distantPast
-    
-    // JavaScript to find and click skip button
-    private func getSkipScript() -> String {
-        return "var b=document.querySelector('#movie_player .ytp-skip-ad-button');if(b){b.click();'skipped';}else{'none';}"
-    }
-    
+    private var lastStatus = ""
+
+    // All AppleScript runs on this one serial queue, and only one check is in flight at a time.
+    private let scriptQueue = DispatchQueue(label: "YouTubeAdSkipper.applescript")
+    private var checkInFlight = false
+
+    // Finds a *visible, clickable* skip button and returns its center in CSS pixels plus
+    // the info needed to convert to screen coordinates. Covers the class names YouTube
+    // has used for the skip button over time.
+    private static let findButtonJS = """
+    (function(){
+      if (!/(^|\\.)youtube\\.com$/.test(location.hostname)) return 'not_youtube';
+      var sels = ['.ytp-skip-ad-button', '.ytp-ad-skip-button-modern', '.ytp-ad-skip-button', 'button[id^=skip-button]'];
+      for (var i = 0; i < sels.length; i++) {
+        var list = document.querySelectorAll('#movie_player ' + sels[i]);
+        for (var j = 0; j < list.length; j++) {
+          var b = list[j];
+          var r = b.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) continue;
+          var cs = getComputedStyle(b);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.5) continue;
+          var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) continue;
+          var top = document.elementFromPoint(cx, cy);
+          if (!top || !(b === top || b.contains(top))) continue;
+          return JSON.stringify({x: cx, y: cy, ih: innerHeight, dpr: devicePixelRatio});
+        }
+      }
+      return 'none';
+    })();
+    """
+
+    private static let checkScript: NSAppleScript? = {
+        let js = findButtonJS
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+        let source = """
+        tell application id "\(chromeBundleID)"
+            if (count of windows) = 0 then return "no_window"
+            set w to front window
+            set r to execute (active tab of w) javascript "\(js)"
+            set b to bounds of w
+            return r & "|" & ((item 1 of b) as text) & "," & ((item 2 of b) as text) & "," & ((item 3 of b) as text) & "," & ((item 4 of b) as text)
+        end tell
+        """
+        let script = NSAppleScript(source: source)
+        var err: NSDictionary?
+        script?.compileAndReturnError(&err)
+        return script
+    }()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "forward.fill", accessibilityDescription: "YouTube Ad Skipper")
-            button.image?.isTemplate = true
-        }
-        
+        setIcon()
         setupMenu()
-        
-        // Check if Chrome allows AppleScript
-        checkChromeScriptingAccess()
-        
+        checkAccessibilityPermission()
         startMonitoring()
     }
-    
+
+    // MARK: - Menu
+
     private func setupMenu() {
         let menu = NSMenu()
-        
+
         let statusMenuItem = NSMenuItem(title: "Status: Active", action: nil, keyEquivalent: "")
         statusMenuItem.tag = 100
         menu.addItem(statusMenuItem)
-        
+
         let countMenuItem = NSMenuItem(title: "Ads Skipped: 0", action: nil, keyEquivalent: "")
         countMenuItem.tag = 101
         menu.addItem(countMenuItem)
-        
+
         menu.addItem(NSMenuItem.separator())
-        
+
         let toggleItem = NSMenuItem(title: "Disable", action: #selector(toggleEnabled), keyEquivalent: "t")
         toggleItem.tag = 102
         menu.addItem(toggleItem)
-        
+
         menu.addItem(NSMenuItem(title: "Test Skip Now", action: #selector(testSkip), keyEquivalent: "s"))
-        
+
         menu.addItem(NSMenuItem.separator())
-        
+
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
-        
+
+        for item in menu.items where item.action != nil { item.target = self }
         statusItem.menu = menu
     }
-    
+
+    private func setStatus(_ text: String) {
+        guard text != lastStatus else { return }
+        lastStatus = text
+        statusItem.menu?.item(withTag: 100)?.title = "Status: \(text)"
+    }
+
+    private func setIcon(_ symbol: String? = nil) {
+        guard let button = statusItem.button else { return }
+        button.image = NSImage(
+            systemSymbolName: symbol ?? (isEnabled ? "forward.fill" : "forward"),
+            accessibilityDescription: "YouTube Ad Skipper"
+        )
+        button.image?.isTemplate = true
+    }
+
     @objc private func toggleEnabled() {
         isEnabled.toggle()
-        
-        if let menu = statusItem.menu {
-            if let statusItem = menu.item(withTag: 100) {
-                statusItem.title = isEnabled ? "Status: Active" : "Status: Paused"
-            }
-            if let toggleItem = menu.item(withTag: 102) {
-                toggleItem.title = isEnabled ? "Disable" : "Enable"
-            }
-        }
-        
-        if let button = statusItem.button {
-            button.image = NSImage(
-                systemSymbolName: isEnabled ? "forward.fill" : "forward",
-                accessibilityDescription: "YouTube Ad Skipper"
-            )
-        }
+        setStatus(isEnabled ? "Active" : "Paused")
+        statusItem.menu?.item(withTag: 102)?.title = isEnabled ? "Disable" : "Enable"
+        setIcon()
     }
-    
+
     @objc private func testSkip() {
         trySkipAd(isManual: true)
     }
-    
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
-    
-    private func checkChromeScriptingAccess() {
-        // Check accessibility permissions (needed for mouse events)
+
+    // MARK: - Permissions
+
+    private func checkAccessibilityPermission() {
+        // Needed to post the real mouse click.
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        let trusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        
-        if !trusted {
-            let alert = NSAlert()
-            alert.messageText = "Accessibility Permission Required"
-            alert.informativeText = "YouTube Ad Skipper needs accessibility permissions to click the skip button.\n\nPlease enable it in System Settings → Privacy & Security → Accessibility"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Open System Settings")
-            alert.addButton(withTitle: "Later")
-            
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-            }
-        }
-        
-        // Test Chrome automation
-        let testScript = """
-        tell application "Google Chrome"
-            return "ok"
-        end tell
-        """
-        
-        var error: NSDictionary?
-        if let script = NSAppleScript(source: testScript) {
-            script.executeAndReturnError(&error)
-            
-            if error != nil {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Automation Permission Required"
-                    alert.informativeText = "YouTube Ad Skipper needs permission to control Chrome.\n\nWhen prompted, click 'OK' to allow access.\n\nIf you denied it previously:\nSystem Settings → Privacy & Security → Automation → Enable Chrome for this app"
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "Got it")
-                    alert.runModal()
-                }
-            }
+        guard !AXIsProcessTrustedWithOptions(options as CFDictionary) else { return }
+
+        let alert = NSAlert()
+        alert.messageText = "Accessibility Permission Required"
+        alert.informativeText = "YouTube Ad Skipper needs accessibility permission to click the skip button.\n\nEnable it in System Settings → Privacy & Security → Accessibility."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
     }
-    
+
+    // MARK: - Skipping
+
     private func startMonitoring() {
-        // Poll every 0.75 seconds
         timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             self?.trySkipAd(isManual: false)
         }
     }
-    
+
+    private var chromeIsRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.chromeBundleID).isEmpty
+    }
+
+    private var chromeIsFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.chromeBundleID
+    }
+
+    /// Always called on the main thread.
     private func trySkipAd(isManual: Bool) {
         guard isEnabled || isManual else { return }
-        
-        // Debounce - don't skip more than once per second
+        guard !checkInFlight else { return }
         guard Date().timeIntervalSince(lastSkipTime) > 1.0 else { return }
-        
-        // Step 1: Get button coordinates from Chrome via JavaScript
-        let getCoords = """
-        tell application "Google Chrome" to execute front window's active tab javascript "var b=document.querySelector('#movie_player .ytp-skip-ad-button');if(b){var r=b.getBoundingClientRect();JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2,sx:window.screenX,sy:window.screenY,oh:window.outerHeight,ih:window.innerHeight});}else{'none';}"
-        """
-        
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+
+        // Talking to Chrome via AppleScript would launch it, so never do that unless it's already open.
+        guard chromeIsRunning else {
+            if isEnabled { setStatus("Active (Chrome not open)") }
+            if isManual { showManualTestResult("Chrome is not running.") }
+            return
+        }
+        // A real click on a Chrome window that isn't in front would land on whatever covers it.
+        guard isManual || chromeIsFrontmost else { return }
+
+        checkInFlight = true
+        scriptQueue.async { [weak self] in
             var error: NSDictionary?
-            guard let script = NSAppleScript(source: getCoords) else { return }
-            let result = script.executeAndReturnError(&error)
-            
-            guard let resultString = result.stringValue, resultString != "none" else {
-                if isManual {
-                    DispatchQueue.main.async {
-                        self?.showManualTestResult("none")
-                    }
-                }
-                return
-            }
-            
-            // Parse coordinates
-            guard let data = resultString.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Double],
-                  let x = json["x"], let y = json["y"],
-                  let screenX = json["sx"], let screenY = json["sy"],
-                  let outerHeight = json["oh"], let innerHeight = json["ih"] else {
-                if isManual {
-                    DispatchQueue.main.async {
-                        self?.showManualTestResult("Failed to parse coordinates")
-                    }
-                }
-                return
-            }
-            
-            // Calculate screen position (account for Chrome toolbar)
-            let toolbarHeight = outerHeight - innerHeight
-            let clickX = screenX + x
-            let clickY = screenY + toolbarHeight + y
-            
-            // Perform real mouse click
+            let result = Self.checkScript?.executeAndReturnError(&error)
+            let output = result?.stringValue
             DispatchQueue.main.async {
-                self?.performClick(at: CGPoint(x: clickX, y: clickY), isManual: isManual)
+                guard let self = self else { return }
+                self.checkInFlight = false
+                self.handleCheckResult(output, error: error, isManual: isManual)
             }
         }
     }
-    
+
+    private func handleCheckResult(_ output: String?, error: NSDictionary?, isManual: Bool) {
+        if let error = error {
+            let code = error[NSAppleScript.errorNumber] as? Int ?? 0
+            let message = error[NSAppleScript.errorMessage] as? String ?? "Unknown error"
+            let status: String
+            if code == -1743 {
+                status = "Needs Chrome automation permission"
+            } else if message.localizedCaseInsensitiveContains("JavaScript") {
+                status = "Enable Chrome → View → Developer → Allow JavaScript from Apple Events"
+            } else {
+                status = "Error talking to Chrome"
+            }
+            setStatus(status)
+            if isManual { showManualTestResult("\(status)\n\n(\(code): \(message))") }
+            return
+        }
+
+        if isEnabled { setStatus("Active") }
+
+        guard let output = output else { return }
+        let parts = output.components(separatedBy: "|")
+        let jsResult = parts[0]
+
+        guard jsResult.hasPrefix("{"), parts.count == 2 else {
+            if isManual { showManualTestResult(jsResult) }
+            return
+        }
+
+        let bounds = parts[1].split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard bounds.count == 4,
+              let data = jsResult.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Double],
+              let x = json["x"], let y = json["y"],
+              let innerHeight = json["ih"], let dpr = json["dpr"] else {
+            if isManual { showManualTestResult("Couldn't read the skip button position.") }
+            return
+        }
+
+        // Window bounds are in screen points (top-left origin). Page coordinates are CSS pixels,
+        // which differ from points by the page zoom: devicePixelRatio = display scale × zoom.
+        let windowLeft = bounds[0], windowTop = bounds[1], windowBottom = bounds[3]
+        let backingScale = screenScale(at: CGPoint(x: windowLeft + 1, y: windowTop + 1))
+        let zoom = dpr / backingScale
+        let contentTop = windowBottom - innerHeight * zoom
+
+        let point = CGPoint(x: windowLeft + x * zoom, y: contentTop + y * zoom)
+        performClick(at: point, isManual: isManual)
+    }
+
+    /// Backing scale (1× or 2×) of the display containing a point in top-left-origin screen coordinates.
+    private func screenScale(at point: CGPoint) -> Double {
+        guard let primaryHeight = NSScreen.screens.first?.frame.height else { return 2 }
+        let flipped = NSPoint(x: point.x, y: primaryHeight - point.y)
+        let screen = NSScreen.screens.first { $0.frame.contains(flipped) } ?? NSScreen.main
+        return Double(screen?.backingScaleFactor ?? 2)
+    }
+
     private func performClick(at point: CGPoint, isManual: Bool) {
-        // CGEvent uses top-left origin (same as web), so no conversion needed
+        let originalPosition = CGEvent(source: nil)?.location
+
         let mouseDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
         let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
-        
         mouseDown?.post(tap: .cghidEventTap)
-        usleep(100000) // 100ms delay
+        usleep(50_000)
         mouseUp?.post(tap: .cghidEventTap)
-        
+
+        // Put the cursor back where the user had it.
+        if let original = originalPosition {
+            CGWarpMouseCursorPosition(original)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+
         lastSkipTime = Date()
         skipCount += 1
-        updateSkipCount()
+        statusItem.menu?.item(withTag: 101)?.title = "Ads Skipped: \(skipCount)"
         flashIcon()
-        
+
         if isManual {
-            showManualTestResult("Clicked at (\(Int(point.x)), \(Int(point.y)))")
+            showManualTestResult("Clicked skip button at (\(Int(point.x)), \(Int(point.y))).")
         }
     }
-    
+
     private func showManualTestResult(_ result: String) {
         let alert = NSAlert()
         alert.messageText = "Skip Test Result"
-        
         switch result {
-        case "skipped":
-            alert.informativeText = "✅ Successfully clicked skip button!"
         case "no_window":
-            alert.informativeText = "No Chrome window open"
+            alert.informativeText = "No Chrome window open."
         case "not_youtube":
-            alert.informativeText = "Current tab is not YouTube"
+            alert.informativeText = "The active Chrome tab is not YouTube."
         case "none":
-            alert.informativeText = "No skip button found on page.\n\nMake sure:\n• An ad is currently playing\n• The skip button has appeared"
+            alert.informativeText = "No visible skip button found.\n\nMake sure:\n• An ad is currently playing\n• The skip button has appeared (countdown finished)"
         default:
             alert.informativeText = result
         }
-        
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
-    
-    private func updateSkipCount() {
-        if let menu = statusItem.menu,
-           let countItem = menu.item(withTag: 101) {
-            countItem.title = "Ads Skipped: \(skipCount)"
-        }
-    }
-    
+
     private func flashIcon() {
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Skipped!")
-            button.image?.isTemplate = true
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                button.image = NSImage(
-                    systemSymbolName: self?.isEnabled == true ? "forward.fill" : "forward",
-                    accessibilityDescription: "YouTube Ad Skipper"
-                )
-                button.image?.isTemplate = true
-            }
+        setIcon("checkmark.circle.fill")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.setIcon()
         }
     }
 }
