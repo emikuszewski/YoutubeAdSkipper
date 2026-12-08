@@ -246,6 +246,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Without Accessibility permission, posted clicks are silently dropped.
+        if !AXIsProcessTrusted() {
+            setStatus("Needs Accessibility permission")
+            if isManual { showManualTestResult("Accessibility permission is missing, so clicks are blocked.\n\nSystem Settings → Privacy & Security → Accessibility: remove YouTube Ad Skipper (–), then add it again (+).") }
+            return
+        }
+
         if isEnabled { setStatus("Active") }
 
         guard let output = output else { return }
